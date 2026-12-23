@@ -58,7 +58,7 @@ jobs:
       # <major>.<minor> from package.json, patch = this workflow's run number: always newer than the last build.
       - name: version
         id: ver
-        working-directory: src/highlight-autoclip-tool
+        working-directory: src
         run: |
           version="$(node -p "require('./package.json').version.split('.').slice(0,2).join('.')").$GITHUB_RUN_NUMBER"
           if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::bad version '$version'"; exit 1; fi
@@ -69,9 +69,9 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: src/highlight-autoclip-tool/package-lock.json
+          cache-dependency-path: src/package-lock.json
       - name: types, lint, app tests
-        working-directory: src/highlight-autoclip-tool
+        working-directory: src
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm run typecheck
@@ -95,7 +95,6 @@ jobs:
     defaults:
       run:
         shell: bash
-        working-directory: highlight-autoclip-tool
     env:
       VERSION: ${{ needs.check.outputs.version }}
     steps:
@@ -109,7 +108,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: highlight-autoclip-tool/package-lock.json
+          cache-dependency-path: package-lock.json
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -191,7 +190,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: installer-${{ matrix.name }}
-          path: highlight-autoclip-tool/upload/*
+          path: upload/*
           compression-level: 0
           if-no-files-found: error
           retention-days: 3
