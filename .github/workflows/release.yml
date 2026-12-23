@@ -1,0 +1,261 @@
+name: release
+
+# Builds Highlight Autoclip from the private source repo and publishes it here, where installed apps update from.
+#
+# Started by the source repo: a push to its `release` branch commits build.json (the source commit) here with a deploy
+# key. The builds run in this public repo because its runners are free; a private repo pays 10x a minute for macOS.
+# The source is read through a read-only deploy key. Nothing is visible to installs until every file is up (a draft).
+
+on:
+  push:
+    branches: [main]
+    paths: [build.json]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Source commit or branch to build
+        required: true
+        default: release
+      build_only:
+        description: Only build the installers (nothing is published)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  SOURCE: mtrung12/highlight-autoclip
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: check
+      cancel-in-progress: true
+    outputs:
+      sha: ${{ steps.ver.outputs.sha }}
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: feed, persist-credentials: false }
+      - name: which commit
+        id: ref
+        env:
+          INPUT: ${{ inputs.ref }}
+        run: |
+          ref="${INPUT:-$(jq -r .ref feed/build.json)}"
+          if ! [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ ]]; then echo "::error::bad ref"; exit 1; fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ steps.ref.outputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+      # <major>.<minor> from package.json, patch = this workflow's run number: always newer than the last build.
+      - name: version
+        id: ver
+        working-directory: src/highlight-autoclip-tool
+        run: |
+          version="$(node -p "require('./package.json').version.split('.').slice(0,2).join('.')").$GITHUB_RUN_NUMBER"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::bad version '$version'"; exit 1; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Building $version" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: src/highlight-autoclip-tool/package-lock.json
+      - name: types, lint, app tests
+        working-directory: src/highlight-autoclip-tool
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run typecheck
+          npm run lint
+          node --test tests/*.test.ts
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: windows-latest, name: windows }
+          # macOS 15: GitHub retired the macOS 14 runner. The app still runs on 14, checked below.
+          - { os: macos-15, name: macos }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    concurrency:
+      group: build-${{ matrix.name }}
+      cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash
+        working-directory: highlight-autoclip-tool
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ needs.check.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: highlight-autoclip-tool/package-lock.json
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+
+      # PyInstaller's bootloader compiled here: the stock one is byte-identical in countless programs, malware among
+      # them, so antivirus scores it badly.
+      - name: compile PyInstaller's bootloader here
+        if: matrix.name == 'windows'
+        run: |
+          echo "UV_NO_BINARY_PACKAGE=pyinstaller" >> "$GITHUB_ENV"
+          echo "PYINSTALLER_COMPILE_BOOTLOADER=1" >> "$GITHUB_ENV"
+      - name: install
+        run: |
+          npm ci --no-audit --no-fund
+          npm run py:setup
+      - name: the bootloader was compiled here
+        if: matrix.name == 'windows'
+        run: |
+          python/.venv/Scripts/python - <<'PY'
+          import hashlib, io, json, sys, urllib.request, zipfile
+          from pathlib import Path
+          import PyInstaller
+          name = "PyInstaller/bootloader/Windows-64bit-intel/run.exe"
+          ours = hashlib.sha256(Path(PyInstaller.HOMEPATH, name).read_bytes()).hexdigest()
+          meta = json.load(urllib.request.urlopen(f"https://pypi.org/pypi/pyinstaller/{PyInstaller.__version__}/json"))
+          url, = [f["url"] for f in meta["urls"] if f["filename"].endswith("win_amd64.whl")]
+          with zipfile.ZipFile(io.BytesIO(urllib.request.urlopen(url).read())) as z:
+              stock = hashlib.sha256(z.read(name)).hexdigest()
+          if ours == stock:
+              sys.exit("::error::run.exe is PyInstaller's stock bootloader, not one compiled here.")
+          PY
+
+      # Verbose and bounded: a stuck test shows by name instead of running to the job limit.
+      - name: backend tests
+        timeout-minutes: 45
+        env:
+          PYTHONFAULTHANDLER: "1"
+          PYTHONUNBUFFERED: "1"
+        run: uv run --project python python -m unittest discover -v -s python -p "test_*.py"
+
+      - name: package
+        run: npm run ${{ matrix.name == 'windows' && 'build:win' || 'build:mac' }} -- -c.extraMetadata.version="$VERSION"
+
+      - name: the packaged backend answers
+        timeout-minutes: 5
+        run: |
+          app=$([ "$RUNNER_OS" = Windows ] && echo dist/win-unpacked/resources || echo "dist/mac-arm64/Highlight Autoclip.app/Contents/Resources")
+          exe=$([ "$RUNNER_OS" = Windows ] && echo backend.exe || echo backend)
+          mkdir -p "$RUNNER_TEMP/data" "$RUNNER_TEMP/videos"
+          # stdin stays open a while: the backend stops when it closes
+          { echo '{"id":1,"method":"ping"}'; sleep 45; } |
+            AUTOCLIP_DATA_DIR="$RUNNER_TEMP/data" AUTOCLIP_VIDEOS_DIR="$RUNNER_TEMP/videos" "$app/backend-$VERSION/$exe" > out.txt 2> err.txt || true
+          grep -q '"id": *1, *"result"' out.txt || { cat err.txt; echo "::error::no answer to ping"; exit 1; }
+          init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}'
+          { echo "$init"; sleep 20; } | AUTOCLIP_DATA_DIR="$RUNNER_TEMP/none" "$app/backend-$VERSION/$exe" mcp > mcp.txt 2> err.txt || true
+          grep -q serverInfo mcp.txt || { cat err.txt; echo "::error::the MCP server does not start"; exit 1; }
+
+      # Every binary of the backend must load on macOS 14: one built for a newer macOS fails there at run time.
+      - name: the backend loads on macOS 14
+        if: matrix.name == 'macos'
+        run: |
+          find python/dist/backend -type f \( -name "*.so" -o -name "*.dylib" -o -perm -u+x \) -exec otool -l {} + 2>/dev/null |
+            awk '/^python\/dist\/backend\/.*:$/ { f = $0 } $1 == "minos" && $2 + 0 > 14 { print "::error::" f " needs macOS " $2; bad = 1 } END { exit bad }'
+
+      - name: the update feed is complete
+        run: |
+          n="highlight-autoclip-tool-$VERSION"
+          if [ "$RUNNER_OS" = Windows ]; then
+            feed=latest.yml; files=("$n-windows-x64-setup.exe" "$n-windows-x64-setup.exe.blockmap")
+            # Without it an installed app cannot look for updates.
+            grep -q "repo: ${GITHUB_REPOSITORY#*/}" dist/win-unpacked/resources/app-update.yml
+          else
+            feed=latest-mac.yml; files=("$n-macos-arm64.zip" "$n-macos-arm64.dmg")
+          fi
+          grep -q "^version: $VERSION\r\?$" "dist/$feed" || { echo "::error::$feed is not $VERSION"; exit 1; }
+          mkdir upload; cp "dist/$feed" upload/
+          for f in "${files[@]}"; do cp "dist/$f" upload/; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.name }}
+          path: highlight-autoclip-tool/upload/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [check, build]
+    if: github.event_name == 'push' || !inputs.build_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          merge-multiple: true
+          path: out
+      - name: publish
+        shell: bash
+        run: |
+          list() { gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | [.id, .draft, .tag_name] | @tsv'; }
+          releases=$(list)
+          # Never behind a newer release (a re-run of an old run): it would become "latest".
+          newest=$(awk -F'\t' '$2 == "false" && $3 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ { print $3 }' <<<"$releases" | sort -V | tail -n 1)
+          if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$TAG" | sort -V | tail -n 1)" != "$TAG" ]; then
+            echo "::error::$newest is already published and is newer than $TAG"; exit 1
+          fi
+          if [ "$newest" = "$TAG" ]; then echo "$TAG is already published"; exit 0; fi
+          # A re-run of this version: drop the draft the earlier attempt left.
+          while IFS=$'\t' read -r id draft name; do
+            if [ "$name" = "$TAG" ] && [ "$draft" = true ]; then gh api -X DELETE "repos/$GH_REPO/releases/$id" </dev/null; fi
+          done <<<"$releases"
+          # Draft first: installed apps see a release only once every file is uploaded.
+          gh release create "$TAG" out/* --draft --title "Highlight Autoclip ${TAG#v}" --notes "Highlight Autoclip ${TAG#v}"
+          gh release edit "$TAG" --draft=false --latest
+
+      # Two releases stay: this one and the version before it (Windows' small updates compare against its blockmap).
+      # Ordered by version, not date: the tags' dates can be equal.
+      - name: prune old releases
+        shell: bash
+        run: |
+          found=""
+          for attempt in 1 2 3 4 5 6; do
+            releases=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | [.id, .draft, .tag_name] | @tsv')
+            found=$(awk -F'\t' -v t="$TAG" '$2 == "false" && $3 == t { print "yes" }' <<<"$releases")
+            if [ -n "$found" ]; then break; fi
+            sleep 5
+          done
+          if [ -z "$found" ]; then echo "::error::$TAG is not in the release list: nothing deleted"; exit 1; fi
+          prev=$(awk -F'\t' -v t="$TAG" '$2 == "false" && $3 != t && $3 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ { print $3 }' <<<"$releases" | sort -V | tail -n 1)
+          echo "keeping $TAG ${prev:-(no older release)}"
+          while IFS=$'\t' read -r id draft name; do
+            if [ -z "$id" ] || ! [[ "$name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then continue; fi
+            if [ "$draft" = false ] && { [ "$name" = "$TAG" ] || [ "$name" = "$prev" ]; }; then continue; fi
+            echo "deleting $name"
+            gh api -X DELETE "repos/$GH_REPO/releases/$id" </dev/null
+            if [ "$name" != "$TAG" ] && [ "$name" != "$prev" ]; then
+              gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$name" </dev/null || true
+            fi
+          done <<<"$releases"
